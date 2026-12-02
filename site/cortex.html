@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cortex: your notes as a brain | The Staley Social</title>
+<meta name="description" content="Cortex is a free, open-source tool that turns a folder of markdown notes into a searchable, living map. It runs on your machine and needs no account.">
+<link rel="canonical" href="https://thestaleysocial.com/cortex.html">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,700;12..96,800&family=Inter+Tight:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* Tokens copied from thestaleysocial.com css/style.css so this page matches the live site. */
+:root{
+  --bg:#090910;--bg-2:#0F0F1A;--bg-3:#14141F;--bg-4:#1A1A28;
+  --blue:#2D63D8;--blue-dim:rgba(45,99,216,.12);--blue-glow:rgba(45,99,216,.28);
+  --text:#EBEBF2;--text-2:#ACACC6;--text-3:#6E6E8C;
+  --border:rgba(255,255,255,.07);--border-hover:rgba(45,99,216,.40);
+  --radius:16px;--radius-sm:10px;--nav-h:76px;
+  --font-display:'Bricolage Grotesque',sans-serif;--font-body:'Inter Tight','Nunito Sans',sans-serif;
+  --ease:cubic-bezier(.4,0,.2,1);
+}
+*,*::before,*::after{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--text);font-family:var(--font-body);font-size:1rem;line-height:1.65;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+a{color:inherit;text-decoration:none}
+.wrap{max-width:1200px;margin:0 auto;padding:0 24px}
+
+/* nav */
+.nav{position:fixed;inset:0 0 auto 0;height:var(--nav-h);z-index:100;display:flex;align-items:center;background:rgba(9,9,15,.88);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border-bottom:1px solid var(--border)}
+.nav .wrap{display:flex;align-items:center;justify-content:space-between;gap:24px;width:100%}
+.logo{font-family:var(--font-display);font-weight:800;font-size:1.2rem;display:flex;align-items:center;gap:10px;white-space:nowrap}
+.logo i{width:10px;height:10px;border-radius:50%;background:var(--blue)}
+.links{display:flex;gap:26px;font-size:.875rem;color:var(--text-2);white-space:nowrap}
+.links a:hover{color:var(--text)}
+@media(max-width:720px){.links{display:none}}
+
+/* buttons */
+.btn{display:inline-flex;align-items:center;gap:8px;font:600 .9rem var(--font-body);letter-spacing:.01em;padding:12px 24px;border-radius:100px;cursor:pointer;touch-action:manipulation;white-space:nowrap;border:1px solid transparent;transition:background .25s var(--ease),transform .25s var(--ease),box-shadow .25s var(--ease)}
+.btn-primary{background:var(--blue);color:#fff}
+.btn-primary:hover{background:#5A7FE8;transform:translateY(-2px);box-shadow:0 8px 24px rgba(45,99,216,.4)}
+.btn-secondary{background:rgba(255,255,255,.07);color:var(--text);border-color:rgba(255,255,255,.1)}
+.btn-secondary:hover{background:rgba(255,255,255,.11)}
+.btn-sm{padding:9px 18px;font-size:.82rem}
+
+/* hero */
+.hero{padding:calc(var(--nav-h) + 72px) 0 40px;text-align:center;background:radial-gradient(ellipse 70% 50% at 50% 0,var(--blue-dim),transparent 70%)}
+.label{display:inline-flex;align-items:center;gap:8px;font:500 .72rem ui-monospace,'SF Mono',Menlo,monospace;letter-spacing:.16em;text-transform:uppercase;color:var(--blue);margin-bottom:20px}
+.label::before{content:"";width:22px;height:1px;background:var(--blue)}
+h1{font-family:var(--font-display);font-weight:800;font-size:clamp(2.3rem,6.2vw,4.4rem);line-height:1.04;letter-spacing:-.02em;margin:0 auto 20px;max-width:15ch}
+h1 em{font-style:normal;color:var(--blue)}
+.sub{font-size:clamp(1rem,2.2vw,1.2rem);color:var(--text-2);max-width:56ch;margin:0 auto 32px}
+.actions{display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
+
+/* live demo */
+.demo{padding:24px 0 8px}
+.frame{position:relative;border:1px solid var(--border);border-radius:var(--radius);background:#03060c;overflow:hidden;box-shadow:0 4px 32px rgba(9,9,20,.65)}
+.frame iframe{display:block;width:100%;height:clamp(360px,62vh,600px);border:0}
+.chips{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin:18px 0 6px}
+.chip{font:500 .8rem var(--font-body);color:var(--text-2);background:var(--bg-3);border:1px solid var(--border);border-radius:100px;padding:8px 14px;cursor:pointer;transition:border-color .25s var(--ease),color .25s var(--ease)}
+.chip:hover{border-color:var(--border-hover);color:var(--text)}
+.cap{text-align:center;font-size:.8rem;color:var(--text-3);margin:6px auto 0;max-width:60ch}
+
+/* points */
+.points{padding:72px 0 24px}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:20px}
+@media(max-width:860px){.grid{grid-template-columns:1fr}}
+.card{background:var(--bg-3);border:1px solid var(--border);border-radius:var(--radius);padding:28px;transition:border-color .25s var(--ease),transform .25s var(--ease)}
+.card:hover{border-color:var(--border-hover);transform:translateY(-3px)}
+.card .n{width:28px;height:2px;background:var(--blue);margin-bottom:18px}
+h2{font-family:var(--font-display);font-weight:700;font-size:1.35rem;line-height:1.2;margin:0 0 10px}
+.card p{margin:0;color:var(--text-2)}
+
+/* quickstart */
+.quick{padding:56px 0 24px}
+.quick h2.big{font-size:clamp(1.7rem,4vw,2.4rem);text-align:center;margin-bottom:8px}
+.quick .lead{text-align:center;color:var(--text-2);margin:0 auto 26px;max-width:52ch}
+pre{margin:0 auto;max-width:720px;background:var(--bg-2);border:1px solid var(--border);border-radius:var(--radius);padding:22px 24px;overflow-x:auto;font:.9rem/1.9 ui-monospace,'SF Mono',Menlo,monospace;color:var(--text);white-space:pre-wrap;word-break:break-word}
+pre span{color:var(--text-3)}
+
+/* cta */
+.cta{padding:56px 0 88px;text-align:center}
+.cta .box{background:var(--bg-3);border:1px solid var(--border);border-radius:var(--radius);padding:44px 24px;background-image:radial-gradient(ellipse 60% 80% at 50% 0,var(--blue-dim),transparent 70%)}
+.cta p{color:var(--text-2);max-width:50ch;margin:0 auto 24px}
+
+footer{border-top:1px solid var(--border);padding:28px 0;color:var(--text-3);font-size:.85rem}
+footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
+footer a:hover{color:var(--text)}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<nav class="nav"><div class="wrap">
+  <a class="logo" href="/"><i></i>The Staley Social</a>
+  <div class="links"><a href="/">Home</a><a href="/os.html">Software</a><a href="/blog/">Blog</a><a href="/contact.html">Contact</a></div>
+  <a class="btn btn-secondary btn-sm" href="https://github.com/Jamitheone/cortex">GitHub</a>
+</div></nav>
+
+<header class="hero"><div class="wrap">
+  <div class="label">Open source</div>
+  <h1>Your notes, as a <em>brain</em> you can ask.</h1>
+  <p class="sub">Cortex turns a folder of markdown notes into a searchable map that thinks out loud. We built it to run our own notes. Now it runs yours.</p>
+  <div class="actions">
+    <a class="btn btn-primary" href="https://github.com/Jamitheone/cortex">Get Cortex on GitHub</a>
+    <a class="btn btn-secondary" href="#quickstart">Three commands to run it</a>
+  </div>
+</div></header>
+
+<section class="demo" id="demo"><div class="wrap">
+  <div class="frame"><iframe src="demo.html" title="Cortex neural view running on a demo set of 30 invented notes" loading="lazy"></iframe></div>
+  <div class="chips" role="group" aria-label="Ask the demo brain">
+    <button class="chip" type="button" data-q="when does the Lichen Atlas go to press">when does the Lichen Atlas go to press</button>
+    <button class="chip" type="button" data-q="who is Marisol Quenby">who is Marisol Quenby</button>
+    <button class="chip" type="button" data-q="what paper do we use for the interior">what paper do we use for the interior</button>
+    <button class="chip" type="button" data-q="who handles distribution">who handles distribution</button>
+  </div>
+  <p class="cap">The real Cortex, running on 30 invented notes about a tiny publishing house. Tap a question and watch it recall.</p>
+</div></section>
+
+<section class="points"><div class="wrap"><div class="grid">
+  <div class="card"><div class="n"></div><h2>Your notes become a searchable brain</h2><p>Point it at any folder of markdown, including an Obsidian vault. Cortex reads the [[links]] between notes, finds the people in them, and answers questions with the note that actually says it.</p></div>
+  <div class="card"><div class="n"></div><h2>Runs local</h2><p>One SQLite file on your own machine. Your notes are only read, never changed or uploaded. Edit a note and the map updates while you watch.</p></div>
+  <div class="card"><div class="n"></div><h2>No account</h2><p>No sign up, no keys, no cloud, no install step. It is plain Python with nothing to download. If you can run python3, you can run Cortex.</p></div>
+</div></div></section>
+
+<section class="quick" id="quickstart"><div class="wrap">
+  <h2 class="big">Up and running in three commands</h2>
+  <p class="lead">The repo ships with a demo set of notes, so the first run shows a living graph right away.</p>
+<pre><span>$</span> git clone https://github.com/Jamitheone/cortex &amp;&amp; cd cortex
+<span>$</span> python3 brain.py ingest
+<span>$</span> python3 brain_app.py   <span># then open http://127.0.0.1:5871</span></pre>
+</div></section>
+
+<section class="cta"><div class="wrap"><div class="box">
+  <div class="label">MIT licensed</div>
+  <h2 style="font-size:clamp(1.5rem,3.5vw,2.1rem);margin-bottom:12px">Free to use, free to change.</h2>
+  <p>Take it, point it at your own notes, and make it yours. If it helps, tell us what you built.</p>
+  <a class="btn btn-primary" href="https://github.com/Jamitheone/cortex">View on GitHub</a>
+</div></div></section>
+
+<footer><div class="wrap"><span>&copy; The Staley Social</span><span><a href="/">Home</a> &nbsp;/&nbsp; <a href="/contact.html">Contact</a></span></div></footer>
+
+<script>
+(function(){
+  var f=document.querySelector('.frame iframe');
+  document.querySelectorAll('.chip').forEach(function(c){
+    c.addEventListener('click',function(){
+      if(f.contentWindow)f.contentWindow.postMessage({cortexRecall:c.dataset.q},'*');
+      document.getElementById('demo').scrollIntoView({block:'nearest',behavior:'smooth'});
+    });
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+cortex.db
+cortex.db-*
+__pycache__/
+site/screenshots/
+.impeccable/
