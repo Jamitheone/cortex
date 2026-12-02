@@ -79,6 +79,10 @@ site/           showcase page (cortex.html) and build_demo.py, which bakes the d
 
 Everything stays on your machine. The page loads no external scripts, fonts or images, and `brain_app.py --check` fails if that ever changes. Cortex makes no network requests of its own.
 
+## Contributing
+
+Help is welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the ground rules and a list of things we would like help with.
+
 ## License
 
 MIT. See `LICENSE`.
