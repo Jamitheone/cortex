@@ -549,6 +549,7 @@ def check():
         assert c.execute("SELECT title FROM notes WHERE path='src/chart.py'").fetchone()[0] == "chart.py"  # comment is not a title
         assert not c.execute("SELECT 1 FROM notes WHERE path LIKE 'gen/%'").fetchone()        # .gitignore honoured
         assert all("\\" not in p for (p,) in c.execute("SELECT path FROM notes"))            # posix paths on every OS
+        c.close()  # Windows cannot delete a temp dir while the database file is still open
     d = NOTES  # bundled demo corpus
     if d.is_dir() and len(_files(d)) >= 20:
         with tempfile.TemporaryDirectory() as td:
@@ -558,6 +559,7 @@ def check():
             assert a["person"] == "Marisol Quenby" and a["sources"][0].startswith("people/"), a
             assert ask(c, "when does the Lichen Atlas go to press")["sources"][0] == "projects/lichen-atlas.md"
             print("demo corpus:", n)
+            c.close()
     print("brain --check OK")
 
 

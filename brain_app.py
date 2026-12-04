@@ -736,13 +736,14 @@ def check():
 
     def run(notes, dbfile, fn):
         brain.NOTES, brain.DB = Path(notes), Path(dbfile)
-        brain.ingest(db())
+        c0 = db(); brain.ingest(c0); c0.close()   # Windows cannot delete the temp db while any connection is open
         srv = serve(0)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             fn(lambda p: urllib.request.urlopen(f"http://127.0.0.1:{srv.server_address[1]}{p}"))
         finally:
             srv.shutdown(); srv.server_close()
+            import gc; gc.collect()  # drop request-scoped connections before the temp dir is removed
 
     try:
         with tempfile.TemporaryDirectory() as td:  # fixture with a planted phone and email to prove --scrub
