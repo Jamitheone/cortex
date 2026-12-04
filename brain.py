@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Cortex: a local brain for a folder of markdown notes. SQLite + FTS5 store, incremental sync, ranked recall.
+"""Cortex: a local brain for a folder of notes, docs and code. SQLite + FTS5 store, incremental sync, ranked recall.
 Usage: brain.py [--notes DIR] [--db FILE] [--scrub] ingest | sync | ask "who is X" | search "q" | stats | --check
 Stdlib only. Notes folder: --notes, or CORTEX_NOTES, or ./notes next to this file. Db: --db, or CORTEX_DB, or ./cortex.db.
 The db is derived data. Delete it any time and `ingest` rebuilds it. Your notes are only ever read, never written."""
-import hashlib, json, math, os, re, sqlite3, sys, tempfile, time
+import fnmatch, hashlib, json, math, os, re, sqlite3, sys, tempfile, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 NOTES = Path(os.environ.get("CORTEX_NOTES") or HERE / "notes").expanduser()
 DB = Path(os.environ.get("CORTEX_DB") or HERE / "cortex.db").expanduser()
 SCRUB = os.environ.get("CORTEX_SCRUB") == "1"  # redact phone numbers and emails in anything the app shows
-SCHEMA_VERSION = 1  # bump to rebuild the (derived) db on schema change
+SCHEMA_VERSION = 2  # bump to rebuild the (derived) db on schema change
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, path TEXT UNIQUE, stem TEXT, title TEXT, body TEXT);
 CREATE TABLE IF NOT EXISTS people(id INTEGER PRIMARY KEY, name TEXT UNIQUE, org TEXT, role TEXT, aliases TEXT, card TEXT DEFAULT '', path TEXT DEFAULT '');
@@ -22,6 +22,17 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(kind UNINDEXED, ref UNINDEXED,
 """
 BM25_W = "bm25(fts, 0, 0, 6, 6, 1)"  # per-column weights: title and slug count 6x body
 LINK = re.compile(r"\[\[([^\]|#]+)|\]\(([^)\s#]+?)\.md")
+DOC_EXT = {".md", ".markdown", ".txt", ".rst", ".org"}
+CODE_EXT = {".py", ".js", ".jsx", ".mjs", ".ts", ".tsx", ".go", ".rs", ".java", ".kt", ".swift", ".rb", ".php", ".c", ".h", ".cc", ".cpp", ".hpp",
+            ".cs", ".sh", ".sql", ".html", ".css", ".lua", ".r", ".scala", ".dart"}
+SKIP_DIRS = {"node_modules", "__pycache__", "venv", ".venv", "site-packages"}
+MAX_BYTES = 512 * 1024  # ponytail: bigger files are bundles, dumps or lockfiles, not knowledge. Raise it if yours are real.
+# ponytail: symbols and imports by regex, not a parser. Good for "where is X defined" and file-to-file edges in most
+# languages; it will miss exotic syntax. Swap in a real parser per language if call graphs are ever needed.
+SYMBOL = re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:pub\s+)?(?:public\s+|private\s+|static\s+)*"
+                    r"(?:def|class|function|func|fn|struct|interface|enum|trait|type|const|let|var)\s+([A-Za-z_]\w+)", re.M)
+IMPORT = re.compile(r"^\s*(?:from\s+([\w.]+)\s+import|import\s+([\w.]+)\s*$|(?:import|export)\b[^'\"\n]*from\s+['\"]([^'\"]+)['\"]"
+                    r"|import\s+['\"]([^'\"]+)['\"]|.*\brequire\(\s*['\"]([^'\"]+)['\"]\s*\)|#include\s+\"([^\"]+)\"|use\s+([\w:]+))", re.M)
 
 
 def configure(notes=None, db=None):
@@ -87,23 +98,59 @@ def connect(db):
     return c
 
 
-def _md_files(root):
-    """Every .md under root, skipping dot-folders (.obsidian, .git, .trash) and node_modules. Unreadable files are skipped, never fatal."""
-    out = []
+def _ignores(root):
+    """Patterns from .cortexignore and .gitignore at the root. ponytail: root files only, no `!` negation, good for 95% of repos."""
+    pats = []
+    for fn in (".cortexignore", ".gitignore"):
+        try:
+            for ln in (Path(root) / fn).read_text(encoding="utf-8", errors="ignore").splitlines():
+                ln = ln.strip()
+                if ln and not ln.startswith(("#", "!")):
+                    pats.append(ln.strip("/"))
+        except OSError:
+            pass
+    return pats
+
+
+def _ignored(rel, name, pats):
+    return any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(rel, p + "/*") for p in pats)
+
+
+def _files(root):
+    """Every note, doc and source file under root (DOC_EXT + CODE_EXT). Skips dot-folders (.obsidian, .git, .trash), dependency
+    folders, anything .cortexignore / .gitignore names, and files over MAX_BYTES. Unreadable files are skipped, never fatal."""
+    out, root, pats = [], Path(root), _ignores(root)
     for dp, dns, fns in os.walk(root):
-        dns[:] = sorted(d for d in dns if not d.startswith(".") and d != "node_modules")
+        base = Path(dp).relative_to(root).as_posix()
+        base = "" if base == "." else base + "/"
+        dns[:] = sorted(d for d in dns if not d.startswith(".") and d not in SKIP_DIRS and not _ignored(base + d, d, pats))
         for fn in sorted(fns):
             p = Path(dp) / fn
-            if fn.endswith(".md") and not fn.startswith("."):
+            if p.suffix.lower() in DOC_EXT | CODE_EXT and not fn.startswith(".") and not _ignored(base + fn, fn, pats):
                 try:
-                    ok = p.is_file() and os.access(p, os.R_OK)
+                    ok = p.is_file() and os.access(p, os.R_OK) and p.stat().st_size <= MAX_BYTES
                 except OSError:
                     ok = False
                 if ok:
                     out.append(p)
-                else:
+                elif not p.is_file() or not os.access(p, os.R_OK):
                     print(f"cortex: WARNING skipping unreadable or dangling path {p}", file=sys.stderr)
     return out
+
+
+def _read(p):
+    b = p.read_text(encoding="utf-8", errors="ignore")
+    return "" if "\0" in b[:2048] else b  # binary that happens to carry a text extension
+
+
+def _is_code(rel):
+    return Path(rel).suffix.lower() in CODE_EXT
+
+
+def _symbols(body, cap=60):
+    """Names a source file defines, plus camelCase split apart, so 'graph context' finds getGraphContext."""
+    names = list(dict.fromkeys(SYMBOL.findall(body)))[:cap]
+    return " ".join(names + [re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", n) for n in names if re.search(r"[a-z][A-Z]", n)])
 
 
 def _put_note(c, rel, body, replace=False):
@@ -111,13 +158,16 @@ def _put_note(c, rel, body, replace=False):
     if replace:
         c.execute("DELETE FROM fts WHERE ref=? AND kind IN ('chunk','fact') ", (rel,))
         c.execute("DELETE FROM facts WHERE source=? AND origin='desc'", (rel,))
-    stem = Path(rel).stem
-    m = re.search(r"^name:\s*(.+)$", body, re.M)
-    h = re.search(r"^#\s+(.+)$", body, re.M)
-    title = (m or h).group(1).strip().strip("\"'") if (m or h) else stem
+    stem, code = Path(rel).stem, _is_code(rel)
+    m = None if code else re.search(r"^name:\s*(.+)$", body, re.M)
+    h = None if code else re.search(r"^#\s+(.+)$", body, re.M)  # in code a leading "# ..." is a comment, not a heading
+    title = (m or h).group(1).strip().strip("\"'") if (m or h) else (Path(rel).name if code else stem)
+    slug = (_slug(rel) + " " + _symbols(body)) if code else _slug(rel)
     c.execute("INSERT OR REPLACE INTO notes(path,stem,title,body) VALUES(?,?,?,?)", (rel, stem, title, body))
     for ch in _chunks(body):
-        c.execute("INSERT INTO fts VALUES('chunk',?,?,?,?)", (rel, title, _slug(rel), ch))
+        c.execute("INSERT INTO fts VALUES('chunk',?,?,?,?)", (rel, title, slug, ch))
+    if code:
+        return
     d = re.search(r'^description:\s*"?(.+?)"?\s*$', body, re.M)
     if d:
         c.execute("INSERT INTO facts(subject,text,source,origin) VALUES(?,?,?,'desc')", (title, d.group(1), rel))
@@ -130,11 +180,26 @@ def _derive(c):
     c.execute("DELETE FROM fts WHERE kind='person'")
     c.execute("DELETE FROM people")
     c.execute("DELETE FROM edges")
-    keys = {}  # normalised file stem or title -> path, so [[Marisol Quenby]] finds marisol-quenby.md
+    keys, stems = {}, {}  # normalised file stem or title -> path, so [[Marisol Quenby]] finds marisol-quenby.md
     rows = c.execute("SELECT path, stem, title FROM notes ORDER BY path").fetchall()
     for path, stem, title in rows:
-        keys.setdefault(_norm(stem), path); keys.setdefault(_norm(title), path)
+        if _is_code(path):
+            stems.setdefault(stem, []).append(path)
+        else:  # docs win [[links]]; a note called "brain" should not resolve to brain.py
+            keys.setdefault(_norm(stem), path); keys.setdefault(_norm(title), path)
+    for stem, ps in stems.items():
+        if len(ps) == 1: keys.setdefault(_norm(stem), ps[0])
     for path, body in c.execute("SELECT path, body FROM notes").fetchall():
+        if _is_code(path):  # import edges: a unique file of that name, else the one in the same folder, else nothing (never guess)
+            here = path.rsplit("/", 1)[0] if "/" in path else ""
+            for g in IMPORT.findall(body):
+                spec = re.sub(r"\.(h|hpp|js|jsx|mjs|ts|tsx|py|css)$", "", next(x for x in g if x))
+                name = [n for n in re.split(r"[./:\\]+", spec) if n]
+                cands = stems.get(name[-1], []) if name else []
+                tgt = cands[0] if len(cands) == 1 else next((p for p in cands if (p.rsplit("/", 1)[0] if "/" in p else "") == here), None)
+                if tgt and tgt != path:
+                    c.execute("INSERT OR IGNORE INTO edges VALUES(?,?,?)", (path, tgt, "imports"))
+            continue
         fm = _fm(body)
         name = (fm.get("name") or "").strip()
         if fm.get("type", "").lower() == "person" and len(name) >= 3:
@@ -168,13 +233,13 @@ def _sha(b):
 
 
 def ingest(c, root=None):
-    """Full rebuild from the markdown tree. One transaction: readers see the old brain or the new one, never half."""
+    """Full rebuild from the notes tree. One transaction: readers see the old brain or the new one, never half."""
     root = Path(root or NOTES)
     for t in ("notes", "people", "facts", "edges", "fts", "files"):
         c.execute(f"DELETE FROM {t}")
-    for p in _md_files(root):
-        body = p.read_text(errors="ignore")
-        rel = str(p.relative_to(root))
+    for p in _files(root):
+        body = _read(p)
+        rel = p.relative_to(root).as_posix()
         _put_note(c, rel, body)
         c.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?)", (rel, *_sig(p), _sha(body)))
     _derive(c)
@@ -193,16 +258,16 @@ def sync(c, root=None):
     root = Path(root or NOTES)
     known = {r[0]: (r[1], r[2], r[3]) for r in c.execute("SELECT path,mtime,size,sha FROM files")}
     if not known or not c.execute("SELECT 1 FROM notes LIMIT 1").fetchone():
-        return {"added": len(_md_files(root)), "changed": 0, "removed": 0, "mode": "full", "counts": ingest(c, root)}
+        return {"added": len(_files(root)), "changed": 0, "removed": 0, "mode": "full", "counts": ingest(c, root)}
     cur, added, changed, touch = {}, [], [], []
-    for p in _md_files(root):
-        rel = str(p.relative_to(root))
+    for p in _files(root):
+        rel = p.relative_to(root).as_posix()
         cur[rel] = p
         sig = _sig(p)
         old = known.get(rel)
         if old and (old[0], old[1]) == sig:
             continue
-        body = p.read_text(errors="ignore")
+        body = _read(p)
         sha = _sha(body)
         if old and old[2] == sha:
             touch.append((rel, *sig, sha))  # mtime moved, content did not
@@ -417,6 +482,8 @@ def ask(c, question, n=5):
         hub = re.match(r"(.*/)?(people|contacts|clients|team)/", ref)
         if hub and (who or any(_stem(e) in slugs for e in ents)):
             mult *= 1.5  # canonical note for a person/client named in the question
+        if _is_code(ref) and {x.lower() for x in SYMBOL.findall(body)} & set(re.findall(r"\w+", ql)):
+            mult *= 2.0  # the file that defines a symbol named in the question beats the files that only call it
         ranked.append((sc * mult, ref, rs))
         if DEBUG:
             print(f"  dbg {ref[:60]:60} raw={sc:6.2f} prior={_prior(ref, who):.2f} cov={cov:.2f} sl={sl:.2f} -> {sc*mult:6.2f}")
@@ -468,8 +535,22 @@ def check():
         assert sr["mode"] == "sync" and sr["added"] == 1 and search(c, "kumquat")[0][1] == "new.md", sr
         (r / "new.md").unlink()
         assert sync(c, r)["removed"] == 1 and not search(c, "kumquat")         # removal drops the note
+        (r / "src").mkdir(); (r / "gen").mkdir()                               # code is knowledge too
+        (r / "src/chart.py").write_text("# draws things\nimport inkwell\n\ndef plotHarborDepth(x):\n    return x\n")
+        (r / "src/inkwell.py").write_text("BLUE = 1\n")
+        (r / "gen/junk.py").write_text("def never(): pass\n"); (r / ".gitignore").write_text("gen/\n*.log\n")
+        sync(c, r)
+        assert ask(c, "where is plotHarborDepth")["sources"][0] == "src/chart.py"            # symbol lookup
+        (r / "src/caller.py").write_text("from chart import plotHarborDepth\nplotHarborDepth(1); plotHarborDepth(2); plotHarborDepth(3)\n")
+        sync(c, r)
+        assert ask(c, "where is plotHarborDepth defined")["sources"][0] == "src/chart.py"    # definer outranks a heavier caller
+        assert search(c, "harbor depth")[0][1] == "src/chart.py"                              # camelCase split
+        assert ("src/chart.py", "src/inkwell.py", "imports") in c.execute("SELECT * FROM edges").fetchall()
+        assert c.execute("SELECT title FROM notes WHERE path='src/chart.py'").fetchone()[0] == "chart.py"  # comment is not a title
+        assert not c.execute("SELECT 1 FROM notes WHERE path LIKE 'gen/%'").fetchone()        # .gitignore honoured
+        assert all("\\" not in p for (p,) in c.execute("SELECT path FROM notes"))            # posix paths on every OS
     d = NOTES  # bundled demo corpus
-    if d.is_dir() and len(_md_files(d)) >= 20:
+    if d.is_dir() and len(_files(d)) >= 20:
         with tempfile.TemporaryDirectory() as td:
             c = connect(Path(td) / "d.db"); n = ingest(c, d)
             assert n["notes"] >= 20 and n["edges"] >= 40 and n["people"] >= 4, n

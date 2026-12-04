@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Cortex: your notes as a brain | The Staley Social</title>
-<meta name="description" content="Cortex is a free, open-source tool that turns a folder of markdown notes into a searchable, living map. It runs on your machine and needs no account.">
+<meta name="description" content="Cortex is a free, open-source tool that turns a folder of notes, docs and code into a searchable, living map. It runs on your own Mac, Windows or Linux machine and needs no account.">
 <link rel="canonical" href="https://thestaleysocial.com/cortex.html">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -99,10 +99,10 @@ footer a:hover{color:var(--text)}
 <header class="hero"><div class="wrap">
   <div class="label">Open source</div>
   <h1>Your notes, as a <em>brain</em> you can ask.</h1>
-  <p class="sub">Cortex turns a folder of markdown notes into a searchable map that thinks out loud. We built it to run our own notes. Now it runs yours.</p>
+  <p class="sub">Cortex turns a folder of notes, docs and code into a searchable map that thinks out loud. No node limit, no account. We built it to run our own notes. Now it runs yours.</p>
   <div class="actions">
     <a class="btn btn-primary" href="https://github.com/Jamitheone/cortex">Get Cortex on GitHub</a>
-    <a class="btn btn-secondary" href="#quickstart">Three commands to run it</a>
+    <a class="btn btn-secondary" href="#quickstart">Two commands to run it</a>
   </div>
 </div></header>
 
@@ -118,17 +118,16 @@ footer a:hover{color:var(--text)}
 </div></section>
 
 <section class="points"><div class="wrap"><div class="grid">
-  <div class="card"><div class="n"></div><h2>Your notes become a searchable brain</h2><p>Point it at any folder of markdown, including an Obsidian vault. Cortex reads the [[links]] between notes, finds the people in them, and answers questions with the note that actually says it.</p></div>
-  <div class="card"><div class="n"></div><h2>Runs local</h2><p>One SQLite file on your own machine. Your notes are only read, never changed or uploaded. Edit a note and the map updates while you watch.</p></div>
-  <div class="card"><div class="n"></div><h2>No account</h2><p>No sign up, no keys, no cloud, no install step. It is plain Python with nothing to download. If you can run python3, you can run Cortex.</p></div>
+  <div class="card"><div class="n"></div><h2>Your notes become a searchable brain</h2><p>Point it at any folder: an Obsidian vault, a docs folder, a code repo. Cortex reads the [[links]] between notes and the imports between files, finds the people in them, and answers questions with the file that actually says it.</p></div>
+  <div class="card"><div class="n"></div><h2>Runs local</h2><p>One SQLite file on your own machine. Your files are only read, never changed or uploaded. Every file is on the map, 80,000 of them if you have that many. Edit one and the map updates while you watch.</p></div>
+  <div class="card"><div class="n"></div><h2>No account</h2><p>No sign up, no keys, no cloud. It runs as an app on Mac, Windows and Linux, in plain Python with nothing else to install. If you can run python3, you can run Cortex.</p></div>
 </div></div></section>
 
 <section class="quick" id="quickstart"><div class="wrap">
-  <h2 class="big">Up and running in three commands</h2>
+  <h2 class="big">Up and running in two commands</h2>
   <p class="lead">The repo ships with a demo set of notes, so the first run shows a living graph right away.</p>
 <pre><span>$</span> git clone https://github.com/Jamitheone/cortex &amp;&amp; cd cortex
-<span>$</span> python3 brain.py ingest
-<span>$</span> python3 brain_app.py   <span># then open http://127.0.0.1:5871</span></pre>
+<span>$</span> python3 brain_app.py --app   <span># opens in your browser, click Open folder</span></pre>
 </div></section>
 
 <section class="cta"><div class="wrap"><div class="box">

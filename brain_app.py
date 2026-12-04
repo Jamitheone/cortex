@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Cortex UI. Stdlib http.server + one HTML page + JSON API over brain.py. Nothing leaves your machine.
 Start: python3 brain_app.py [--notes DIR] [--db FILE] [--port 5871] [--host 127.0.0.1] [--scrub]   then open http://127.0.0.1:5871
+App:   python3 brain_app.py --app    remembers your folder in ~/.cortex, opens your browser, has an Open folder button
 Self-check: python3 brain_app.py --check
 Reads the db built by `brain.py ingest`; edits to your notes are picked up live (the app syncs when files change)."""
-import json, re, sys, tempfile, threading, time, urllib.request, urllib.parse
+import hashlib, json, os, re, shutil, subprocess, sys, tempfile, threading, time, urllib.request, urllib.parse, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -14,6 +15,7 @@ PORT = 5871
 
 
 def scrub(o):
+    if not brain.SCRUB: return o
     if isinstance(o, str): return brain.redact(o)
     if isinstance(o, list): return [scrub(x) for x in o]
     if isinstance(o, dict): return {k: scrub(v) for k, v in o.items()}
@@ -89,22 +91,22 @@ def api_graph(nid):
     return {"nodes": list(nodes.values()), "links": links}
 
 
-GRAPH_CAP = 1800   # max nodes shipped to the NEURAL view (top by degree) to hold 60 fps
-GRAPH_LOBES = 8    # communities kept as separate brain lobes, the rest fold into one
+SIM_MAX = 6000     # up to here the page runs a live force layout; above it, a static cluster map (same constant in the page)
+GRAPH_LOBES = 8    # communities kept as separate brain lobes in the live layout, the rest fold into one
 
 
 def api_graph_all():
-    """Whole brain for the NEURAL view: nodes (notes + people) and index-pair edges. Labels only."""
+    """Whole brain for the NEURAL view: every note and person, no cap. Index-pair edges and a community id per node."""
     c = db()
     notes = {p: (i, t) for i, p, t in c.execute("SELECT id,path,title FROM notes")}
     people = {"person:" + n for (n,) in c.execute("SELECT name FROM people")}
-    deg, pairs = {}, []
+    deg, pairs = dict.fromkeys(list(notes) + sorted(people), 0), []
     for s_, d_ in c.execute("SELECT src,dst FROM edges"):
-        if s_ == d_ or (s_ not in notes and s_ not in people) or (d_ not in notes and d_ not in people): continue
-        pairs.append((s_, d_)); deg[s_] = deg.get(s_, 0) + 1; deg[d_] = deg.get(d_, 0) + 1
-    keep = sorted(deg, key=lambda k: (-deg[k], k))[:GRAPH_CAP]
+        if s_ == d_ or s_ not in deg or d_ not in deg: continue
+        pairs.append((s_, d_)); deg[s_] += 1; deg[d_] += 1
+    keep = sorted(deg, key=lambda k: (-deg[k], k))
     idx = {k: i for i, k in enumerate(keep)}
-    edges = [[idx[a], idx[b]] for a, b in pairs if a in idx and b in idx]
+    edges = [[idx[a], idx[b]] for a, b in pairs]
     adj = [[] for _ in keep]
     for a, b in edges: adj[a].append(b); adj[b].append(a)
     lab = list(range(len(keep)))  # label propagation, deterministic order, hubs first
@@ -119,13 +121,26 @@ def api_graph_all():
         if not moved: break
     size = {}
     for l in lab: size[l] = size.get(l, 0) + 1
-    top = {l: n for n, (l, _) in enumerate(sorted(size.items(), key=lambda kv: -kv[1])[:GRAPH_LOBES])}
+    lobes = GRAPH_LOBES if len(keep) <= SIM_MAX else min(250, max(GRAPH_LOBES, int(len(keep) ** 0.5 / 2)))
+    top = {l: n for n, (l, k) in enumerate(sorted(size.items(), key=lambda kv: (-kv[1], kv[0]))[:lobes]) if k > 1}
     nodes = []
     for i, k in enumerate(keep):
         isp = k.startswith("person:")
         nodes.append({"id": i, "key": k, "label": k[7:] if isp else notes[k][1], "type": "person" if isp else "note",
-                      "degree": deg[k], "nid": None if isp else notes[k][0], "grp": top.get(lab[i], GRAPH_LOBES)})
-    return {"nodes": nodes, "edges": edges, "lobes": GRAPH_LOBES + 1, "total": len(deg)}
+                      "degree": deg[k], "nid": None if isp else notes[k][0], "grp": top.get(lab[i], lobes)})
+    return {"nodes": nodes, "edges": edges, "lobes": lobes + 1, "total": len(keep)}
+
+
+_GC = {"sig": None, "b": b""}
+
+
+def graph_bytes():
+    """The graph as JSON bytes, rebuilt only when the brain changed (communities on a big brain take seconds)."""
+    c = db()
+    sig = (tuple(api_stats().values()), (c.execute("SELECT v FROM meta WHERE k='synced_at'").fetchone() or ("",))[0], str(brain.DB), brain.SCRUB)
+    if _GC["sig"] != sig:
+        _GC.update(sig=sig, b=json.dumps(scrub(api_graph_all()), separators=(",", ":")).encode())
+    return _GC["b"]
 
 
 def api_recall(q):
@@ -142,21 +157,59 @@ def api_recall(q):
     return {"q": q, "person": a.get("person"), "sources": out}
 
 
-def _note_files():
-    return brain._md_files(brain.NOTES)
+_PULSE = {"t": 0.0, "cost": 0.0}
 
 
 def api_pulse(since):
-    """Notes edited since `since` (epoch secs). Syncs the db first so the graph stays current. Short labels only."""
+    """Notes edited since `since` (epoch secs). Syncs the db first so the graph stays current. Short labels only.
+    ponytail: a polling walk with backoff (a big tree is re-walked at most every 10x what the walk costs). A file watcher is the upgrade."""
     now = time.time()
     ev = []
-    if since > 0:
-        for p in _note_files():
+    if since > 0 and now - _PULSE["t"] >= _PULSE["cost"] * 10:
+        for p in brain._files(brain.NOTES):
             try: mt = p.stat().st_mtime
             except OSError: continue
-            if mt > since: ev.append({"kind": "edit", "label": p.stem[:40], "t": round(mt, 1), "match": [str(p.relative_to(brain.NOTES))]})
+            if mt > since: ev.append({"kind": "edit", "label": p.stem[:40], "t": round(mt, 1), "match": [p.relative_to(brain.NOTES).as_posix()]})
         if ev: brain.sync(db())
+        _PULSE.update(t=time.time(), cost=time.time() - now)
     return {"now": round(now, 1), "events": ev[:12]}
+
+
+APP = False  # --app: folder remembered in ~/.cortex, Quit button shown
+HOME = Path.home() / ".cortex"
+
+
+def app_db(notes):
+    return HOME / (hashlib.sha1(str(notes).encode()).hexdigest()[:12] + ".db")
+
+
+def pick_folder():
+    """Native folder dialog using only what the OS ships. {'path': str}, {'cancel': True}, or {'path': None} when there is no dialog."""
+    if sys.platform == "darwin":
+        cmd = ["osascript", "-e", 'POSIX path of (choose folder with prompt "Open a folder in Cortex")']
+    elif os.name == "nt":
+        cmd = ["powershell", "-NoProfile", "-STA", "-Command", "Add-Type -AssemblyName System.Windows.Forms; "
+               "$f = New-Object System.Windows.Forms.FolderBrowserDialog; if ($f.ShowDialog() -eq 'OK') { $f.SelectedPath }"]
+    else:
+        cmd = next((x for x in (["zenity", "--file-selection", "--directory"], ["kdialog", "--getexistingdirectory"]) if shutil.which(x[0])), None)
+    if not cmd: return {"path": None}
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=600, creationflags=0x08000000 if os.name == "nt" else 0).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return {"path": None}
+    return {"path": out} if out else {"cancel": True}
+
+
+def open_folder(path):
+    """Point the running app at another folder. Its index lives in ~/.cortex, the folder itself is only read."""
+    p = Path(str(path)).expanduser()
+    if not str(path).strip() or not p.is_dir(): return {"error": f"Not a folder: {path}"}
+    p = p.resolve()
+    brain.configure(notes=p, db=app_db(p))
+    brain.sync(db())
+    HOME.mkdir(parents=True, exist_ok=True)
+    (HOME / "config.json").write_text(json.dumps({"notes": str(p)}))
+    return {"ok": True, "folder": str(p), **api_stats()}
 
 
 def api_stats():
@@ -171,7 +224,8 @@ ROUTES = [
     (r"^/api/person/(.+)$", lambda m, q: api_person(urllib.parse.unquote(m.group(1)))),
     (r"^/api/recall$", lambda m, q: api_recall(q.get("q", [""])[0]) if q.get("q", [""])[0].strip() else {"q": "", "sources": []}),
     (r"^/api/pulse$", lambda m, q: api_pulse(float(q.get("since", ["0"])[0] or 0))),
-    (r"^/api/graph$", lambda m, q: api_graph_all()),
+    (r"^/api/graph$", lambda m, q: graph_bytes()),
+    (r"^/api/config$", lambda m, q: {"cortex": True, "notes": str(brain.NOTES), "app": APP}),
     (r"^/api/graph/(\d+)$", lambda m, q: api_graph(int(m.group(1)))),
     (r"^/api/stats$", lambda m, q: api_stats()),
 ]
@@ -189,7 +243,29 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
+    def _hostok(self):  # a page on another site must not reach this server by pointing its own name at 127.0.0.1
+        return (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]") in ("127.0.0.1", "localhost", "::1")
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        ok = self.client_address[0] in ("127.0.0.1", "::1") and self._hostok() and self.headers.get("X-Cortex") == "1"
+        if not ok:  # only this machine, only our own page (the custom header cannot be sent cross-site without a preflight we never answer)
+            return self._send(403, "application/json", '{"error":"forbidden"}')
+        try:
+            body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+            path = urllib.parse.urlparse(self.path).path
+            if path == "/api/pick": res = pick_folder()
+            elif path == "/api/open": res = open_folder(body.get("path", ""))
+            elif path == "/api/quit" and APP:
+                res = {"ok": True}; threading.Thread(target=self.server.shutdown, daemon=True).start()
+            else: return self._send(404, "application/json", '{"error":"not found"}')
+        except Exception as e:
+            return self._send(500, "application/json", json.dumps({"error": str(e)[:200]}))
+        self._send(200, "application/json", json.dumps(res))
+
     def do_GET(self):
+        if self.loopback and not self._hostok():
+            return self._send(403, "application/json", '{"error":"forbidden"}')
         u = urllib.parse.urlparse(self.path)
         if u.path in ("/", "/index.html"):
             return self._send(200, "text/html; charset=utf-8", PAGE)
@@ -203,12 +279,36 @@ class H(BaseHTTPRequestHandler):
                     return self._send(500, "application/json", json.dumps({"error": str(e)[:200]}))
                 if res is None:
                     return self._send(404, "application/json", '{"error":"not found"}')
-                return self._send(200, "application/json", json.dumps(scrub(res)))
+                return self._send(200, "application/json", res if isinstance(res, bytes) else json.dumps(scrub(res)))
         self._send(404, "application/json", '{"error":"not found"}')
 
 
 def serve(port, host="127.0.0.1"):
+    H.loopback = host in ("127.0.0.1", "localhost", "::1")
     return ThreadingHTTPServer((host, port), H)
+
+
+def app_main(port):
+    """Double-click mode: reopen the last folder (the demo notes the first time), index it, open the browser."""
+    global APP
+    APP = True
+    url = f"http://127.0.0.1:{port}"
+    try:  # already running: just bring the page up
+        if json.loads(urllib.request.urlopen(url + "/api/config", timeout=1).read()).get("cortex"):
+            return webbrowser.open(url)
+    except Exception:
+        pass
+    try: last = Path(json.loads((HOME / "config.json").read_text())["notes"])
+    except Exception: last = None
+    notes = last if last and last.is_dir() else brain.HERE / "notes"
+    brain.configure(notes=notes, db=app_db(notes))
+    brain.sync(db())
+    try: srv = serve(port)
+    except OSError: srv = serve(0)
+    url = f"http://127.0.0.1:{srv.server_address[1]}"
+    print(f"Cortex on {url}  (notes: {brain.NOTES})", flush=True)
+    threading.Timer(0.4, webbrowser.open, [url]).start()
+    srv.serve_forever()
 
 
 PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -233,8 +333,8 @@ h2{margin:0 0 4px;color:var(--cy);font-size:18px;font-weight:600}.path{color:var
 svg{width:100%;height:440px;background:var(--panel);border:1px solid var(--line)}
 .row{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media(max-width:760px){.row{grid-template-columns:1fr}header{flex-wrap:wrap}}
 
-#nc{position:fixed;inset:0;display:none;z-index:0;cursor:grab;background:#03060c}
-body.neural #nc{display:block}body.neural main{display:none}body.neural{overflow:hidden;background:#03060c}
+#gl,#nc{position:fixed;inset:0;display:none;z-index:0}#nc{cursor:grab}#gl{background:#03060c}
+body.neural #nc,body.neural #gl{display:block}#quit{display:none}body.neural main{display:none}body.neural{overflow:hidden;background:#03060c}
 body.neural header{background:#04080f99;border-bottom-color:#0e3a4a88;backdrop-filter:blur(4px)}
 .vig{position:fixed;inset:0;pointer-events:none;z-index:1;display:none;background:radial-gradient(ellipse at center,transparent 45%,#000000b3 100%)}
 .hud{position:fixed;z-index:1;display:none;pointer-events:none;font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--dim);line-height:1.8}
@@ -265,8 +365,8 @@ main{padding:16px}
 @media(max-width:400px){#ttl,#modes{top:138px}#res{top:172px}}
 @media(prefers-reduced-motion:reduce){#res{transition:none}#q:focus{box-shadow:none}}
 </style></head><body>
-<header><h1>Cortex</h1><input id="q" placeholder="ask the brain..." autofocus><nav><a href="#/">Neural</a><a href="#/search">Search</a><a href="#/people">People</a></nav><span id="stats"></span></header>
-<canvas id="nc"></canvas><div class="vig"></div>
+<header><h1>Cortex</h1><input id="q" placeholder="ask the brain..." autofocus><nav><a href="#/">Neural</a><a href="#/search">Search</a><a href="#/people">People</a><a id="fold" title="Open another folder">Open folder</a><a id="quit">Quit</a></nav><span id="stats"></span></header>
+<canvas id="gl"></canvas><canvas id="nc"></canvas><div class="vig"></div>
 <div class="hud" id="hud-bl">NODES <b id="hud-n">0</b><br>EDGES <b id="hud-e">0</b><br>SIGNAL <i id="hud-live">listening</i></div>
 <div class="hud" id="hud-bm">drag <i>pan</i> / wheel <i>zoom</i> / drag node <i>poke</i> / click <i>open</i> / ask <i>recalls</i></div>
 <div class="hud" id="hud-br">PULSES <b id="hud-p">0</b><br>RENDER <b id="hud-fps">0</b></div>
@@ -317,7 +417,9 @@ async function route(){const h=location.hash.slice(1)||'/',p=h.split('/');
  catch(e){m.innerHTML='<div class="card">Error: '+esc(e.message)+'</div>'}}
 /* ===== NEURAL view: hand-written force layout (Barnes-Hut) + signal cascade on canvas ===== */
 const NEURAL=(()=>{
-const cv=$('#nc'),cx2=cv.getContext('2d',{alpha:false}),RM=matchMedia('(prefers-reduced-motion: reduce)').matches;
+const cv=$('#nc'),glc=$('#gl');let gl=null;try{gl=glc.getContext('webgl2',{alpha:false,antialias:true})}catch(e){}
+if(!gl){glc.style.display='none';cv.style.background='#03060c'}
+const cx2=cv.getContext('2d',{alpha:!!gl}),RM=matchMedia('(prefers-reduced-motion: reduce)').matches;
 const MAXP=1100,MAXR=160,SPAWN_P=0.2,IDLE_CAP=180,IDLE_ST=.5;
 let W=0,H=0,DPR=1,running=false,loaded=false,raf=0;
 let N=0,E=0,HL,X,Y,VX,VY,FX,FY,DEG,TYP,GRP,PH,EN,LAST,PIN,EA,EB,EL,ADJS,ADJ,KEY,LABEL,NID,keyIdx=new Map();
@@ -330,13 +432,65 @@ const spr=[[34,211,238],[245,165,36],[225,245,255]].map(c=>{const s=document.cre
  g.fillStyle=r;g.fillRect(0,0,64,64);return s});
 const CSS_COL=['34,211,238','245,165,36','225,245,255'];
 
-function size(){DPR=Math.min(devicePixelRatio||1,2);W=innerWidth;H=innerHeight;cv.width=W*DPR;cv.height=H*DPR;cv.style.width=W+'px';cv.style.height=H+'px'}
+function size(){DPR=Math.min(devicePixelRatio||1,2);W=innerWidth;H=innerHeight;for(const k of [cv,glc]){k.width=W*DPR;k.height=H*DPR;k.style.width=W+'px';k.style.height=H+'px'}}
+
+// ---- WebGL2 layer: every node and every edge in two draw calls, so the map has no node cap. Signals and labels stay on the 2D canvas above it. ----
+const SIM_MAX=6000; // ponytail: above this the layout is a static cluster map, no physics on the main thread. A worker-run simulation is the upgrade.
+let GLS=null,POS,EP,EIN=0,posDirty=true,STATIC=false,FIT=.8,FITS=.8;
+function glInit(){
+ const sh=(t,src)=>{const o=gl.createShader(t);gl.shaderSource(o,src);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(o));return o};
+ const pg=(v,f)=>{const o=gl.createProgram();gl.attachShader(o,sh(gl.VERTEX_SHADER,v));gl.attachShader(o,sh(gl.FRAGMENT_SHADER,f));gl.linkProgram(o);return o};
+ const pn=pg(`#version 300 es
+in vec2 q;in vec2 p;in vec2 dt;in float en;uniform vec2 cam;uniform vec2 vp;uniform float s;uniform float dim;uniform float dens;out vec2 uv;out vec4 col;
+void main(){float hub=min(1.,dt.x/30.),r=(1.6+sqrt(min(dt.x,100.))*.9)*s*(1.+en*.9),d=max(r*(2.4+en*2.4),1.4);
+gl_Position=vec4(((p-cam)*s+q*d)/vp*vec2(2,-2),0,1);uv=q;
+vec3 c=dt.y>.5?vec3(.961,.647,.141):(hub>.55?vec3(.882,.961,1.):vec3(.133,.827,.933));col=vec4(c,min(1.,(.28+hub*.35)*dens+en*.85)*dim);}`,`#version 300 es
+precision mediump float;in vec2 uv;in vec4 col;out vec4 o;
+void main(){float r=length(uv);if(r>1.)discard;float g=r<.18?mix(1.,.55,r/.18):r<.5?mix(.55,.12,(r-.18)/.32):mix(.12,0.,(r-.5)/.5);o=vec4(col.rgb*g*col.a,1.);}`);
+ const pe=pg(`#version 300 es
+in vec2 p;uniform vec2 cam;uniform vec2 vp;uniform float s;void main(){gl_Position=vec4((p-cam)*s/vp*vec2(2,-2),0,1);}`,`#version 300 es
+precision mediump float;uniform vec3 col;out vec4 o;void main(){o=vec4(col,1.);}`);
+ const B=gl.ARRAY_BUFFER,nb=()=>gl.createBuffer();
+ GLS={pn,pe,vaoN:gl.createVertexArray(),vaoE:gl.createVertexArray(),bQ:nb(),bP:nb(),bD:nb(),bEn:nb(),bE:nb()};
+ const at=(prog,name,buf,n,div)=>{const l=gl.getAttribLocation(prog,name);gl.bindBuffer(B,buf);gl.enableVertexAttribArray(l);gl.vertexAttribPointer(l,n,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(l,div)};
+ gl.bindBuffer(B,GLS.bQ);gl.bufferData(B,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+ gl.bindVertexArray(GLS.vaoN);at(pn,'q',GLS.bQ,2,0);at(pn,'p',GLS.bP,2,1);at(pn,'dt',GLS.bD,2,1);at(pn,'en',GLS.bEn,1,1);
+ gl.bindVertexArray(GLS.vaoE);at(pe,'p',GLS.bE,2,0);gl.bindVertexArray(null);
+ gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE)}
+function glBuild(){if(!gl)return;if(!GLS)glInit();POS=new Float32Array(N*2);EP=new Float32Array(E*4);const D=new Float32Array(N*2),B=gl.ARRAY_BUFFER;
+ for(let i=0;i<N;i++){D[i*2]=DEG[i];D[i*2+1]=TYP[i]}
+ gl.bindBuffer(B,GLS.bD);gl.bufferData(B,D,gl.STATIC_DRAW);gl.bindBuffer(B,GLS.bP);gl.bufferData(B,POS,gl.DYNAMIC_DRAW);
+ gl.bindBuffer(B,GLS.bEn);gl.bufferData(B,EN,gl.DYNAMIC_DRAW);gl.bindBuffer(B,GLS.bE);gl.bufferData(B,EP,gl.DYNAMIC_DRAW);posDirty=true}
+function glDraw(){const B=gl.ARRAY_BUFFER,s=cam.s,u=(o,n)=>gl.getUniformLocation(o,n);
+ gl.viewport(0,0,glc.width,glc.height);gl.clearColor(.012,.024,.047,1);gl.clear(gl.COLOR_BUFFER_BIT);
+ if(posDirty||!STATIC){for(let i=0;i<N;i++){POS[i*2]=X[i];POS[i*2+1]=Y[i]}
+  // static map: short edges go first, long ones after, each in a scattered order so a prefix of either is a fair sample
+  const P=E%7919?7919:7907;let k=0;EIN=E;for(let pass=0;pass<(STATIC?2:1);pass++){for(let i=0;i<E;i++){const e=STATIC?(i*P)%E:i,a=EA[e],b=EB[e];
+   if(STATIC&&((X[a]-X[b])**2+(Y[a]-Y[b])**2<9216)!==(pass===0))continue;const o=k++*4;EP[o]=X[a];EP[o+1]=Y[a];EP[o+2]=X[b];EP[o+3]=Y[b]}if(STATIC&&!pass)EIN=k}
+  gl.bindBuffer(B,GLS.bP);gl.bufferSubData(B,0,POS);gl.bindBuffer(B,GLS.bE);gl.bufferSubData(B,0,EP);posDirty=false}
+ gl.bindBuffer(B,GLS.bEn);gl.bufferSubData(B,0,EN);
+ // edge brightness falls with how many edges are on screen, so 200,000 of them read as structure and not as a white sheet
+ // zoomed out on a big brain only a sample of edges is drawn (all of them return as you zoom in), and packed nodes dim so hubs and firing nodes stand out
+ // long edges cross the whole map, so at most 20,000 of them are drawn and they fade as you zoom in on one neighbourhood
+ const z=Math.min(1,FIT/s),vis=EIN*z*z,M=Math.min(EIN,Math.ceil(EIN*Math.min(1,20000/(vis+1)))),MC=Math.min(E-EIN,20000),dens=STATIC?Math.max(.15,Math.min(1,.85*64*s*s)):1,
+  ea=Math.max(.02,(.1+Math.min(.22,s*.08))*Math.min(1,Math.sqrt(3000/(Math.min(vis,20000)+1))))*Math.min(DPR,1.6);
+ let o=GLS.pe;gl.useProgram(o);gl.uniform2f(u(o,'cam'),cam.x,cam.y);gl.uniform2f(u(o,'vp'),W,H);gl.uniform1f(u(o,'s'),s);gl.uniform3f(u(o,'col'),.078*ea,.47*ea,.588*ea);
+ gl.bindVertexArray(GLS.vaoE);gl.drawArrays(gl.LINES,0,M*2);
+ if(MC){const ec=Math.max(.006,ea*z*.6);gl.uniform3f(u(o,'col'),.078*ec,.47*ec,.588*ec);gl.drawArrays(gl.LINES,EIN*2,MC*2)}
+ o=GLS.pn;gl.useProgram(o);gl.uniform2f(u(o,'cam'),cam.x,cam.y);gl.uniform2f(u(o,'vp'),W,H);gl.uniform1f(u(o,'s'),s);gl.uniform1f(u(o,'dim'),dimK);gl.uniform1f(u(o,'dens'),dens);
+ gl.bindVertexArray(GLS.vaoN);gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,N);gl.bindVertexArray(null)}
+// Static map for big brains: communities packed on a sunflower spiral (largest in the middle), members on a spiral inside each, hubs at the centre.
+function galaxy(L){const cnt=new Int32Array(L),SP=8;for(let i=0;i<N;i++)cnt[GRP[i]]++;
+ const ord=Array.from(cnt.keys()).filter(g=>cnt[g]).sort((a,b)=>cnt[b]-cnt[a]),gx=new Float32Array(L),gy=new Float32Array(L);let area=0,bound=1;
+ ord.forEach((g,k)=>{const R=SP*Math.sqrt(cnt[g])+24,r=k?Math.sqrt(2*area)+R:0,a=k*2.39996;gx[g]=Math.cos(a)*r;gy[g]=Math.sin(a)*r;area+=R*R;bound=Math.max(bound,r+R)});
+ const seen=new Int32Array(L);for(let i=0;i<N;i++){const g=GRP[i],k=seen[g]++,r=SP*Math.sqrt(k+.5),a=k*2.39996;X[i]=gx[g]+Math.cos(a)*r;Y[i]=gy[g]+Math.sin(a)*r;VX[i]=VY[i]=0}
+ FITS=Math.min(W,H)/(2.15*bound)}
 
 function build(d,keep){
  const old=keep?{X,Y,VX,VY,keyIdx}:null;
  N=d.nodes.length;E=d.edges.length;
  X=new Float32Array(N);Y=new Float32Array(N);VX=new Float32Array(N);VY=new Float32Array(N);FX=new Float32Array(N);FY=new Float32Array(N);
- DEG=new Int32Array(N);TYP=new Uint8Array(N);GRP=new Uint8Array(N);PH=new Float32Array(N*2);EN=new Float32Array(N);LAST=new Float32Array(N).fill(-9);PIN=new Uint8Array(N);HL=new Float32Array(N);
+ DEG=new Int32Array(N);TYP=new Uint8Array(N);GRP=new Uint16Array(N);PH=new Float32Array(N*2);EN=new Float32Array(N);LAST=new Float32Array(N).fill(-9);PIN=new Uint8Array(N);HL=new Float32Array(N);
  KEY=new Array(N);LABEL=new Array(N);NID=new Array(N);const nk=new Map();
  const L=d.lobes||1;anchors=[];for(let g=0;g<L;g++){const a=g/L*6.2832+.4;anchors.push([Math.cos(a)*(g?300:0)*1.25,Math.sin(a)*(g?300:0)*.9])}
  const fresh=[];
@@ -353,8 +507,9 @@ function build(d,keep){
  ADJ=new Int32Array(ADJS[N]*1);const fill=ADJS.slice(0,N);
  for(let i=0;i<E;i++){ADJ[fill[EA[i]]++]=EB[i];ADJ[fill[EB[i]]++]=EA[i]}
  // edge index per adjacency slot not needed: pulses are keyed by edge, found by search below
- if(!old){alpha=1;for(let k=0;k<120;k++)step(1)}else{alpha=.5}
- P.n=0;R.n=0;
+ STATIC=N>SIM_MAX;
+ if(STATIC)galaxy(L);else if(!old){alpha=1;for(let k=0;k<120;k++)step(1)}else{alpha=.5}
+ P.n=0;R.n=0;glBuild();
  return fresh;
 }
 
@@ -399,8 +554,8 @@ function step(dt){if(!FX||!N)return;
 }
 
 // ---- signals ----
-let EIDX=null;function edgeMap(){EIDX=new Map();for(let e=0;e<E;e++){EIDX.set(EA[e]*65536+EB[e],e);EIDX.set(EB[e]*65536+EA[e],e)}}
-function emit(a,b,st){if(!FX||!N||P.n>=MAXP)return;if(!EIDX)edgeMap();const e=EIDX.get(a*65536+b);if(e===undefined)return;
+let EIDX=null;function edgeMap(){EIDX=new Map();for(let e=0;e<E;e++){EIDX.set(EA[e]*N+EB[e],e);EIDX.set(EB[e]*N+EA[e],e)}}
+function emit(a,b,st){if(!FX||!N||P.n>=MAXP)return;if(!EIDX)edgeMap();const e=EIDX.get(a*N+b);if(e===undefined)return;
  const i=P.n++;P.e[i]=e;P.d[i]=EA[e]===a?1:-1;P.t[i]=0;P.sp[i]=(.9+Math.random()*.7)*(RM?.35:1)*SPEED;P.st[i]=st;spawnCnt++;ppsAcc++}
 function ring(i,c){if(RM||R.n>=MAXR)return;const r=R.n++;R.x[r]=X[i];R.y[r]=Y[i];R.a[r]=1;R.c[r]=c}
 function fire(i,st,from){if(!FX||!N||i<0||i>=N)return;
@@ -474,17 +629,18 @@ function drawRecall(c,s,ox,oy){const t=RC.t||0;
 const lblCap=60;let hover=-1,drag=-1,dragMoved=0,panning=false,lastM=[0,0],downAt=[0,0],pulseLabel=null;
 function w2sx(x){return (x-cam.x)*cam.s+W/2}function w2sy(y){return (y-cam.y)*cam.s+H/2}
 function render(){if(!FX||!N||!EA)return;
- const c=cx2;c.setTransform(DPR,0,0,DPR,0,0);c.globalCompositeOperation='source-over';c.fillStyle='#03060c';c.fillRect(0,0,W,H);
+ const c=cx2;c.setTransform(DPR,0,0,DPR,0,0);c.globalCompositeOperation='source-over';
+ if(gl){glDraw();c.clearRect(0,0,W,H)}else{c.fillStyle='#03060c';c.fillRect(0,0,W,H)}
  c.globalCompositeOperation='lighter';
  const s=cam.s,ox=W/2-cam.x*s,oy=H/2-cam.y*s;
- // edges: one batched path, faint; hovered node's edges brighter
+ // no WebGL2: the 2D path still draws edges and nodes (fine for a few thousand nodes)
  c.lineWidth=1;c.strokeStyle='rgba(20,120,150,'+(.1+Math.min(.22,s*.08))+')';c.beginPath();
- for(let e=0;e<E;e++){const a=EA[e],b=EB[e],ax=X[a]*s+ox,ay=Y[a]*s+oy,bx=X[b]*s+ox,by=Y[b]*s+oy;
+ if(!gl)for(let e=0;e<E;e++){const a=EA[e],b=EB[e],ax=X[a]*s+ox,ay=Y[a]*s+oy,bx=X[b]*s+ox,by=Y[b]*s+oy;
   if((ax<0&&bx<0)||(ax>W&&bx>W)||(ay<0&&by<0)||(ay>H&&by>H))continue;c.moveTo(ax,ay);c.lineTo(bx,by)}
  c.stroke();
  if(hover>=0){c.strokeStyle='rgba(245,165,36,.55)';c.beginPath();for(let k=ADJS[hover];k<ADJS[hover+1];k++){const j=ADJ[k];c.moveTo(X[hover]*s+ox,Y[hover]*s+oy);c.lineTo(X[j]*s+ox,Y[j]*s+oy)}c.stroke()}
  // nodes
- for(let i=0;i<N;i++){const sx=X[i]*s+ox,sy=Y[i]*s+oy;if(sx<-40||sx>W+40||sy<-40||sy>H+40)continue;
+ if(!gl)for(let i=0;i<N;i++){const sx=X[i]*s+ox,sy=Y[i]*s+oy;if(sx<-40||sx>W+40||sy<-40||sy>H+40)continue;
   const en=EN[i],hub=Math.min(1,DEG[i]/30),r=(1.6+Math.sqrt(DEG[i])*.9)*s*(1+en*.9);
   const sp=TYP[i]?spr[1]:(hub>.55?spr[2]:spr[0]);
   c.globalAlpha=Math.min(1,.28+hub*.35+en*.85)*dimK;const d=r*(2.4+en*2.4);c.drawImage(sp,sx-d,sy-d,d*2,d*2)}
@@ -517,7 +673,7 @@ function frame(ts){
  const dtr=Math.min(.05,(ts-lastT)/1000||.016);lastT=ts;tNow=ts/1000;
  fpsAcc+=dtr;fpsN++;
  const t0=performance.now();
- if(RC)recallUpdate();step(1);if(mode==='live'||mode==='recall')spontaneous(dtr*(RC?.4:1));else if(mode==='dream')dreamTick(dtr);
+ if(RC)recallUpdate();if(!STATIC)step(1);if(mode==='live'||mode==='recall')spontaneous(dtr*(RC?.4:1));else if(mode==='dream')dreamTick(dtr);
  dimK+=((mode==='dream'?.55:1)-dimK)*.04;
  if(mode==='live'&&!RC&&performance.now()-idleT>60000)setMode('dream',true);
  if(mode==='live'&&ts-pulseT>4000){pulseT=ts;pulse()}
@@ -537,14 +693,14 @@ function pick(mx,my){let best=-1,bd=1e9;const s=cam.s;for(let i=0;i<N;i++){const
 function s2w(mx,my){return [(mx-W/2)/cam.s+cam.x,(my-H/2)/cam.s+cam.y]}
 cv.addEventListener('mousedown',e=>{downAt=lastM=[e.clientX,e.clientY];dragMoved=0;const i=pick(e.clientX,e.clientY);if(i>=0){drag=i;PIN[i]=1;alpha=Math.max(alpha,.5)}else panning=true});
 addEventListener('mousemove',e=>{if(!running)return;const mx=e.clientX,my=e.clientY;
- if(drag>=0){const w=s2w(mx,my);X[drag]=w[0];Y[drag]=w[1];VX[drag]=VY[drag]=0;alpha=Math.max(alpha,.45)}
+ if(drag>=0){const w=s2w(mx,my);X[drag]=w[0];Y[drag]=w[1];VX[drag]=VY[drag]=0;posDirty=true;alpha=Math.max(alpha,.45)}
  else if(panning){cam.x-=(mx-lastM[0])/cam.s;cam.y-=(my-lastM[1])/cam.s}
  else hover=e.target===cv?pick(mx,my):-1;
  dragMoved+=Math.abs(mx-lastM[0])+Math.abs(my-lastM[1]);lastM=[mx,my];cv.style.cursor=drag>=0||panning?'grabbing':(hover>=0?'pointer':'grab')});
 addEventListener('mouseup',e=>{if(!running)return;
  if(drag>=0){PIN[drag]=0;if(Math.abs(e.clientX-downAt[0])+Math.abs(e.clientY-downAt[1])<5){openNode(drag)}else fire(drag,1,-1)}
  drag=-1;panning=false});
-cv.addEventListener('wheel',e=>{e.preventDefault();const b=s2w(e.clientX,e.clientY),f=Math.exp(-e.deltaY*.0015);cam.s=Math.max(.15,Math.min(8,cam.s*f));
+cv.addEventListener('wheel',e=>{e.preventDefault();const b=s2w(e.clientX,e.clientY),f=Math.exp(-e.deltaY*.0015);cam.s=Math.max(STATIC?FITS*.5:.15,Math.min(8,cam.s*f));
  cam.x=b[0]-(e.clientX-W/2)/cam.s;cam.y=b[1]-(e.clientY-H/2)/cam.s},{passive:false});
 function openNode(i){location.hash=TYP[i]?'#/p/'+encodeURIComponent(LABEL[i]):(NID[i]?'#/n/'+NID[i]:'#/')}
 addEventListener('resize',()=>{if(running)size()});
@@ -554,12 +710,20 @@ function fireSearch(results){let hit=0;results.forEach((r,k)=>{const key=r.kind=
   if(i!==undefined){hit++;setTimeout(()=>{fire(i,1.25,-1);ring(i,2)},k*90)}});return hit}
 
 function show(){$('body').classList.add('neural');if(!loaded){loaded=true;size();
-  j('/api/graph').then(d=>{build(d,false);cam.s=Math.min(W,H*1.4)/1150;EIDX=null}).catch(e=>{loaded=false;$('#hud-p').textContent='graph load failed'})}else size();
+  j('/api/graph').then(d=>{build(d,false);cam.s=Math.min(W,H*1.4)/1150;if(STATIC)cam.s=FITS;FIT=cam.s;EIDX=null}).catch(e=>{loaded=false;$('#hud-p').textContent='graph load failed'})}else size();
  running=true;touch();lastT=performance.now();raf=requestAnimationFrame(frame)}
 function hide(){running=false;cancelAnimationFrame(raf);$('body').classList.remove('neural')}
-return {show,hide,fireSearch,recall,setMode,isLoaded:()=>N>0};
+return {show,hide,fireSearch,recall,setMode,isLoaded:()=>N>0,info:()=>({N,E,EIN,STATIC,gl:!!gl,fps:fps_shown,s:cam.s}),
+ // real cost of one full frame in ms, GPU included (readPixels waits for the draw to finish). In the console: NEURAL.bench()
+ bench:(n=20)=>{const t=performance.now(),px=new Uint8Array(4);for(let i=0;i<n;i++){render();if(gl)gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,px)}return +((performance.now()-t)/n).toFixed(2)},
+ zoom:(k)=>{cam.s*=k}};
 })();
 
+const post=(u,b)=>fetch(u,{method:'POST',headers:{'X-Cortex':'1','Content-Type':'application/json'},body:JSON.stringify(b||{})}).then(r=>r.json());
+$('#fold').addEventListener('click',async()=>{let p=(await post('/api/pick')).path;if(p===undefined)return;if(p===null)p=prompt('Full path of the folder to open');if(!p)return;
+ $('#stats').textContent='indexing '+p+' ...';const r=await post('/api/open',{path:p});if(r.error){alert(r.error);return}location.hash='#/';location.reload()});
+$('#quit').addEventListener('click',async()=>{await post('/api/quit');document.body.innerHTML='<main><div class="card">Cortex has quit. You can close this tab.</div></main>'});
+j('/api/config').then(c=>{$('#fold').title='Open another folder (now: '+c.notes+')';if(c.app)$('#quit').style.display='inline'}).catch(()=>{});
 addEventListener('hashchange',route);route();
 j('/api/stats').then(s=>$('#stats').textContent=s.notes+' notes / '+s.people+' people / '+s.edges+' edges');
 </script></body></html>"""
@@ -612,6 +776,14 @@ def check():
             p = json.loads(get("/api/person/" + urllib.parse.quote(people[0]["name"])).read()); assert p["facts"] and p["notes"], p
             pu = json.loads(get("/api/pulse?since=1").read()); assert pu["events"] and pu["events"][0]["match"], pu  # files are newer than epoch 1
             assert json.loads(get("/api/stats").read())["notes"] >= 20
+            assert ga["total"] == n and json.loads(get("/api/config").read())["cortex"]                    # nothing held back from the map
+            port = get("/api/stats").url.split(":")[2].split("/")[0]
+            def raw(method, path, headers):
+                r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method, headers=headers, data=b"{}" if method == "POST" else None)
+                try: return urllib.request.urlopen(r).status
+                except urllib.error.HTTPError as e: return e.code
+            assert raw("GET", "/api/stats", {"Host": "evil.example"}) == 403                              # DNS rebinding cannot read notes
+            assert raw("POST", "/api/open", {}) == 403 and raw("POST", "/api/quit", {"X-Cortex": "1"}) == 404   # no cross-site writes, no quit outside app mode
             try: get("/api/note/99999"); assert False
             except urllib.error.HTTPError as e: assert e.code == 404
             print(f"demo corpus: {n} nodes, {len(ga['edges'])} edges, recall #1 = {rc['sources'][0]['title']}, {len(people)} people")
@@ -629,6 +801,8 @@ if __name__ == "__main__":
     else:
         port = int(a[a.index("--port") + 1]) if "--port" in a else PORT
         host = a[a.index("--host") + 1] if "--host" in a else "127.0.0.1"
+        if "--app" in a or (getattr(sys, "frozen", False) and not a):  # a downloaded build has no arguments: it is the app
+            sys.exit(app_main(port))
         if not brain.NOTES.is_dir():
             sys.exit(f"cortex: notes folder not found: {brain.NOTES}\nPoint at one with --notes DIR or CORTEX_NOTES=DIR")
         if api_stats()["notes"] == 0:

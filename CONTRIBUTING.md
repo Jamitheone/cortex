@@ -22,6 +22,10 @@ Both should end in `OK`. They build throwaway databases and never touch your own
 
 ## Things we would like help with
 
+- A call graph for code. Today the map is file level: symbols are indexed and imports are edges, calls between functions are not.
+- A real layout for big maps. Above 6,000 nodes the map is a static cluster layout. A simulation in a worker would bring the physics back.
+- Signed builds, an Intel Mac build, and testing the Windows and Linux apps on real machines.
+- More languages for symbol and import detection (see `SYMBOL` and `IMPORT` in `brain.py`).
 - More link styles: block references, embeds, tags as nodes.
 - Faster first ingest on very large vaults.
 - Keyboard navigation and screen reader labels in the app.

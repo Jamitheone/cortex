@@ -4,11 +4,29 @@ Your notes, as a brain you can ask.
 
 ![Cortex neural view recalling an answer from the demo notes](site/cortex-demo.png)
 
-Cortex turns a folder of markdown notes into a searchable, living map. It reads the `[[links]]` between your notes, finds the people in them, and answers questions with the note that actually says it. It runs on your own machine, needs no account, and is plain Python with no dependencies.
+Cortex turns a folder of notes, docs and code into a searchable, living map. It reads the `[[links]]` between your notes and the imports between your source files, finds the people in them, and answers questions with the file that actually says it. It runs on your own machine, needs no account, and is plain Python with no dependencies. It works the same on macOS, Windows and Linux.
 
-- `brain.py` builds a SQLite + FTS5 index of your notes and ranks answers.
+- `brain.py` builds a SQLite + FTS5 index of the folder and ranks answers.
 - `brain_app.py` serves a local page with a neural view of the whole graph, plus search, note and people pages.
 - `notes/` is a demo set of 30 invented notes, so the first run shows something alive.
+
+There is no node limit. Every file is on the map. Measured on one laptop: 80,000 notes index in 38 seconds, a question comes back in about half a second, and the full map (80,000 nodes, 210,000 edges) draws in under 10 ms a frame. A real repo of 8,500 files indexes in 9 seconds.
+
+## Run it as an app
+
+Download the build for your system from [Releases](https://github.com/Jamitheone/cortex/releases), open it, and Cortex comes up in your browser on the demo notes. Click **Open folder** to point it at your own. It remembers the folder next time, and **Quit** stops it.
+
+- **macOS (Apple silicon):** unzip `Cortex-mac-apple-silicon.zip` and open `Cortex.app`.
+- **Windows:** run `Cortex-windows.exe`.
+- **Linux:** unpack `Cortex-linux-x86_64.tar.gz` and run `./cortex`.
+
+The builds are not code signed yet, so the first launch shows a warning. On macOS, right-click the app and choose Open (or allow it under System Settings, Privacy & Security). On Windows, choose More info, then Run anyway. If you would rather not, run it from source, it is the same app:
+
+```bash
+python3 brain_app.py --app
+```
+
+In app mode the index lives in `~/.cortex`, one small database per folder. Your folder is only ever read.
 
 ## Quickstart
 
@@ -20,9 +38,9 @@ python3 brain_app.py
 
 Open http://127.0.0.1:5871. Type a question in the box and press Enter to watch it recall. Try `when does the Lichen Atlas go to press` or `who is Marisol Quenby`.
 
-Needs Python 3.8+ with the standard `sqlite3` module (FTS5 is built in on current macOS, Linux and Windows builds).
+Needs Python 3.9+ with the standard `sqlite3` module (FTS5 is built in on current macOS, Linux and Windows builds).
 
-## Point it at your own notes (Obsidian or any folder)
+## Point it at your own folder (Obsidian vault, docs, or a code repo)
 
 ```bash
 python3 brain.py --notes ~/Documents/MyVault --db ~/.cortex/vault.db ingest
@@ -31,7 +49,9 @@ python3 brain_app.py --notes ~/Documents/MyVault --db ~/.cortex/vault.db
 
 Or set `CORTEX_NOTES` and `CORTEX_DB` once. Defaults are `./notes` and `./cortex.db`.
 
-- Cortex reads every `.md` file under the folder and never writes to it. Dot folders (`.obsidian`, `.git`, `.trash`) are skipped.
+- Cortex reads notes and docs (`.md`, `.txt`, `.rst`, `.org`) and source code (Python, JavaScript, TypeScript, Go, Rust, Java, Kotlin, Swift, Ruby, PHP, C, C++, C#, shell, SQL, HTML, CSS and more) and never writes to the folder.
+- Dot folders (`.obsidian`, `.git`), `node_modules`, virtual environments and files over 512 KB are skipped. Patterns in a `.gitignore` or `.cortexignore` at the top of the folder are honoured.
+- For code, the functions, classes and types a file defines are indexed by name, so `where is parseInvoice defined` finds the file that defines it. Imports between files become edges. The map is file level: it does not trace calls between functions.
 - `[[Note Name]]`, `[[note-name|alias]]`, `[[note#heading]]` and `[text](note.md)` links all become edges. Matching ignores case, spaces, dashes and underscores.
 - A note is a person if its frontmatter says `type: person`. `name`, `role`, `org` and `aliases` are used for the people page and for "who is" questions. Without any, you still get notes, links and recall.
 - A frontmatter `description:` line is indexed as a short fact about the note, and `name:` (or the first `# heading`) is its title.
@@ -64,20 +84,30 @@ python3 brain.py --check
 python3 brain_app.py --check
 ```
 
-Both build throwaway databases (your real one is never touched), then run against the bundled demo notes: ingest, search, links, mentions, incremental sync, ranking, every API route, and the scrub option.
+Both build throwaway databases (your real one is never touched), then run against the bundled demo notes: ingest, search, links, mentions, code symbols and imports, ignore files, incremental sync, ranking, every API route, and the scrub option.
+
+## Build the app yourself
+
+```bash
+pip install pyinstaller
+pyinstaller --windowed --name Cortex --add-data notes:notes brain_app.py
+```
+
+PyInstaller is only the wrapper. The app inside is still plain Python with no dependencies.
 
 ## Layout
 
 ```
 brain.py        store, ingest, sync, ranking, CLI
-brain_app.py    local web app and JSON API (stdlib http.server), one self-contained page
+brain_app.py    local web app and JSON API (stdlib http.server), one self-contained page, `--app` mode
 notes/          demo corpus, 30 invented notes
 site/           showcase page (cortex.html) and build_demo.py, which bakes the demo graph into site/demo.html
+.github/        runs both self-tests on macOS, Windows and Linux, and builds the downloads on a version tag
 ```
 
 ## Privacy
 
-Everything stays on your machine. The page loads no external scripts, fonts or images, and `brain_app.py --check` fails if that ever changes. Cortex makes no network requests of its own.
+Everything stays on your machine. The page loads no external scripts, fonts or images, and `brain_app.py --check` fails if that ever changes. Cortex makes no network requests of its own. The app listens on 127.0.0.1 only, refuses requests that arrive under another site's name, and only its own page can change which folder is open.
 
 ## Contributing
 
