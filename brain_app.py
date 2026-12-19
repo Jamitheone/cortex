@@ -387,12 +387,16 @@ async function search(q){$('#q').value=q;const d=await j('/api/search?q='+encode
   const href=r.kind==='person'?'#/p/'+encodeURIComponent(r.ref):(r.id?'#/n/'+r.id:'#');
   return '<div class="card"><span class="k">'+esc(r.kind)+'</span><a href="'+href+'">'+esc(r.title)+'</a><div class="snip">'+hl(r.snippet)+'</div></div>'}).join('')||'<div class="card">Nothing.</div>'}
 function pills(a,f){return a.map(f).join('')||'<span class="snip">none</span>'}
+// make [[wikilinks]] in a note body clickable: resolve each to its note id, leave unresolved ones as plain text
+function linkifyBody(body,links){const map={};links.forEach(l=>{map[l.title]=l.id});
+ return body.replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g,(m,t,alias)=>{const id=map[t.trim()];
+  return id!=null?'<a href="#/n/'+id+'">'+(alias||t)+'</a>':m})}
 async function note(id){const [d,g]=await Promise.all([j('/api/note/'+id),j('/api/graph/'+id)]);
  m.innerHTML='<h2>'+esc(d.title)+'</h2><div class="path">'+esc(d.path)+'</div>'+
  '<div class="lbl">Neighborhood</div><svg id="g"></svg>'+
  '<div class="row"><div><div class="lbl">Backlinks ('+d.backlinks.length+')</div>'+pills(d.backlinks,x=>'<a class="pill" href="#/n/'+x.id+'">'+esc(x.title)+'</a>')+'</div>'+
  '<div><div class="lbl">Links out ('+d.links.length+') / People</div>'+pills(d.links,x=>'<a class="pill" href="#/n/'+x.id+'">'+esc(x.title)+'</a>')+pills(d.people,x=>'<a class="pill" style="border-color:var(--am)" href="#/p/'+encodeURIComponent(x)+'">'+esc(x)+'</a>')+'</div></div>'+
- '<div class="lbl">Body</div><pre>'+esc(d.body)+'</pre>';graph(g)}
+ '<div class="lbl">Body</div><pre>'+linkifyBody(esc(d.body),d.links.concat(d.backlinks))+'</pre>';graph(g)}
 function graph(g){const s=$('#g'),W=s.clientWidth||900,H=440,cx=W/2,cy=H/2,N=g.nodes;
  const pos={},c=N.find(n=>n.type==='center'),o=N.filter(n=>n!==c);
  pos[c.id]={x:cx,y:cy};o.forEach((n,i)=>{const a=i/o.length*6.2832,r=(i%2?.38:.46)*H;pos[n.id]={x:cx+Math.cos(a)*r*1.9,y:cy+Math.sin(a)*r}});
