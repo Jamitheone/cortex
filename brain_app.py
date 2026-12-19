@@ -353,6 +353,7 @@ body.neural .vig,body.neural .hud{display:block}
 html,body{max-width:100%;overflow-x:hidden}
 @media(max-width:600px){
 header{gap:8px;padding:8px 16px}h1{font-size:11px;letter-spacing:.2em}nav{order:2}nav a{margin-right:10px}#stats{display:none}
+#nbhd{display:none}/* 19-node graph can't be legible at phone width; the backlink/links-out pills below give the same navigation */
 #q{order:3;flex:1 1 100%;max-width:none;min-width:0}
 main{padding:16px}
 #hud-bm{display:none}.hud{font-size:9px;letter-spacing:.1em;line-height:1.6}
@@ -393,17 +394,18 @@ function linkifyBody(body,links){const map={};links.forEach(l=>{map[l.title]=l.i
   return id!=null?'<a href="#/n/'+id+'">'+(alias||t)+'</a>':m})}
 async function note(id){const [d,g]=await Promise.all([j('/api/note/'+id),j('/api/graph/'+id)]);
  m.innerHTML='<h2>'+esc(d.title)+'</h2><div class="path">'+esc(d.path)+'</div>'+
- '<div class="lbl">Neighborhood</div><svg id="g"></svg>'+
+ '<div id="nbhd"><div class="lbl">Neighborhood</div><svg id="g"></svg></div>'+
  '<div class="row"><div><div class="lbl">Backlinks ('+d.backlinks.length+')</div>'+pills(d.backlinks,x=>'<a class="pill" href="#/n/'+x.id+'">'+esc(x.title)+'</a>')+'</div>'+
  '<div><div class="lbl">Links out ('+d.links.length+') / People</div>'+pills(d.links,x=>'<a class="pill" href="#/n/'+x.id+'">'+esc(x.title)+'</a>')+pills(d.people,x=>'<a class="pill" style="border-color:var(--am)" href="#/p/'+encodeURIComponent(x)+'">'+esc(x)+'</a>')+'</div></div>'+
  '<div class="lbl">Body</div><pre>'+linkifyBody(esc(d.body),d.links.concat(d.backlinks))+'</pre>';graph(g)}
 function graph(g){const s=$('#g'),W=s.clientWidth||900,H=440,cx=W/2,cy=H/2,N=g.nodes;
+ const labelPx=Math.min(W*0.3,170),maxLbl=Math.max(7,Math.floor(labelPx/7.2)),rx=Math.max(50,W/2-labelPx-14),ry=H*0.42; // fit nodes + right-anchored labels inside W (was a fixed 1.9x stretch that clipped on mobile)
  const pos={},c=N.find(n=>n.type==='center'),o=N.filter(n=>n!==c);
- pos[c.id]={x:cx,y:cy};o.forEach((n,i)=>{const a=i/o.length*6.2832,r=(i%2?.38:.46)*H;pos[n.id]={x:cx+Math.cos(a)*r*1.9,y:cy+Math.sin(a)*r}});
+ pos[c.id]={x:cx,y:cy};o.forEach((n,i)=>{const a=i/o.length*6.2832,f=i%2?.85:1;pos[n.id]={x:cx+Math.cos(a)*rx*f,y:cy+Math.sin(a)*ry*f}});
  let h='';g.links.forEach(l=>{const a=pos[l.source],b=pos[l.target];if(a&&b)h+='<line x1="'+a.x+'" y1="'+a.y+'" x2="'+b.x+'" y2="'+b.y+'" stroke="#0e5a70" stroke-width="1"/>'});
  N.forEach(n=>{const p=pos[n.id],col=n.type==='center'?'#f5a524':n.type==='person'?'#f5a524':'#22d3ee',r=n.type==='center'?9:5;
   const href=n.type==='person'?'#/p/'+encodeURIComponent(n.label):(n.nid?'#/n/'+n.nid:null);
-  const t=(n.label.length>26?n.label.slice(0,25)+'~':n.label);
+  const t=(n.label.length>maxLbl?n.label.slice(0,maxLbl-1)+'~':n.label);
   const body='<circle cx="'+p.x+'" cy="'+p.y+'" r="'+r+'" fill="'+(n.type==='person'?'none':col)+'" stroke="'+col+'" stroke-width="1.5"/><text x="'+(p.x+r+4)+'" y="'+(p.y+4)+'" fill="'+col+'" font-size="10" font-family="monospace">'+esc(t)+'</text>';
   h+=href?'<a href="'+href+'" style="cursor:pointer">'+body+'</a>':body});
  s.innerHTML=h}
