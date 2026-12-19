@@ -710,7 +710,13 @@ function fireSearch(results){let hit=0;results.forEach((r,k)=>{const key=r.kind=
   if(i!==undefined){hit++;setTimeout(()=>{fire(i,1.25,-1);ring(i,2)},k*90)}});return hit}
 
 function show(){$('body').classList.add('neural');if(!loaded){loaded=true;size();
-  j('/api/graph').then(d=>{build(d,false);cam.s=Math.min(W,H*1.4)/1150;if(STATIC)cam.s=FITS;FIT=cam.s;EIDX=null}).catch(e=>{loaded=false;$('#hud-p').textContent='graph load failed'})}else size();
+  j('/api/graph').then(d=>{build(d,false);
+   cam.s=Math.min(W,H*1.4)/1150;
+   if(N>0){let x0=1/0,y0=1/0,x1=-1/0,y1=-1/0;                 // fit the live graph to its real node bounds, so any size fills the view
+    for(let i=0;i<N;i++){if(X[i]<x0)x0=X[i];if(X[i]>x1)x1=X[i];if(Y[i]<y0)y0=Y[i];if(Y[i]>y1)y1=Y[i]}
+    cam.x=(x0+x1)/2;cam.y=(y0+y1)/2;
+    cam.s=Math.max(.2,Math.min(Math.min(W/Math.max(x1-x0,1),H/Math.max(y1-y0,1))*.78,4))}
+   if(STATIC)cam.s=FITS;FIT=cam.s;EIDX=null}).catch(e=>{loaded=false;$('#hud-p').textContent='graph load failed'})}else size();
  running=true;touch();lastT=performance.now();raf=requestAnimationFrame(frame)}
 function hide(){running=false;cancelAnimationFrame(raf);$('body').classList.remove('neural')}
 return {show,hide,fireSearch,recall,setMode,isLoaded:()=>N>0,info:()=>({N,E,EIN,STATIC,gl:!!gl,fps:fps_shown,s:cam.s}),
@@ -736,14 +742,13 @@ def check():
 
     def run(notes, dbfile, fn):
         brain.NOTES, brain.DB = Path(notes), Path(dbfile)
-        c0 = db(); brain.ingest(c0); c0.close()   # Windows cannot delete the temp db while any connection is open
+        brain.ingest(db())
         srv = serve(0)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             fn(lambda p: urllib.request.urlopen(f"http://127.0.0.1:{srv.server_address[1]}{p}"))
         finally:
             srv.shutdown(); srv.server_close()
-            import gc; gc.collect()  # drop request-scoped connections before the temp dir is removed
 
     try:
         with tempfile.TemporaryDirectory() as td:  # fixture with a planted phone and email to prove --scrub

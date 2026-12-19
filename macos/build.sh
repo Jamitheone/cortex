@@ -43,18 +43,24 @@ MIN=$(printf '%s\n12.0\n' "${PYMIN:-12.0}" | sort -V | tail -1)
 
 echo "4/5 signing as: $SIGN"
 ENT="$OUT/work/app.entitlements"; cp "$SRC/Cortex.entitlements" "$ENT"
+# Hardened runtime is required for Developer ID notarization and allowed for the store; --timestamp only when really signing.
+# The MAS application-identifier/team entitlements need a provisioning profile, so add them only for a store build (PROFILE set).
+RT=""; TS=""
 if [ "$SIGN" != "-" ]; then
-  TEAM=$(sed -E 's/.*\(([A-Z0-9]{10})\)$/\1/' <<<"$SIGN")
-  /usr/libexec/PlistBuddy -c "Add :com.apple.application-identifier string $TEAM.$ID" -c "Add :com.apple.developer.team-identifier string $TEAM" "$ENT"
-  [ -n "${PROFILE:-}" ] && cp "$PROFILE" "$APP/Contents/embedded.provisionprofile"
+  RT="--options runtime"; TS="--timestamp"   # hardened runtime: needed for Developer ID notarization, breaks an ad-hoc PyInstaller launch
+  if [ -n "${PROFILE:-}" ]; then
+    TEAM=$(sed -E 's/.*\(([A-Z0-9]{10})\)$/\1/' <<<"$SIGN")
+    /usr/libexec/PlistBuddy -c "Add :com.apple.application-identifier string $TEAM.$ID" -c "Add :com.apple.developer.team-identifier string $TEAM" "$ENT"
+    cp "$PROFILE" "$APP/Contents/embedded.provisionprofile"
+  fi
 fi
 # inside out: every library, then the frameworks, then the server (it inherits the sandbox), then the app
 find "$APP/Contents/Frameworks" -type f | while read -r f; do
-  if file -b "$f" | grep -q "Mach-O"; then codesign --force --sign "$SIGN" "$f" 2>/dev/null; fi
+  if file -b "$f" | grep -q "Mach-O"; then codesign --force $RT $TS --sign "$SIGN" "$f" 2>/dev/null; fi
 done
-find "$APP/Contents/Frameworks" -type d -name "*.framework" | while read -r f; do codesign --force --sign "$SIGN" "$f" 2>/dev/null; done
-codesign --force --sign "$SIGN" -i "$ID.server" --entitlements "$SRC/Server.entitlements" "$APP/Contents/MacOS/CortexServer"
-codesign --force --sign "$SIGN" --entitlements "$ENT" "$APP"
+find "$APP/Contents/Frameworks" -type d -name "*.framework" | while read -r f; do codesign --force $RT $TS --sign "$SIGN" "$f" 2>/dev/null; done
+codesign --force $RT $TS --sign "$SIGN" -i "$ID.server" --entitlements "$SRC/Server.entitlements" "$APP/Contents/MacOS/CortexServer"
+codesign --force $RT $TS --sign "$SIGN" --entitlements "$ENT" "$APP"
 codesign --verify --deep --strict "$APP"
 
 echo "5/5 done: $APP (macOS $MIN or later, $(du -sh "$APP" | cut -f1))"

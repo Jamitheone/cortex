@@ -17,8 +17,6 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest, ubuntu-latest]
         python: ["3.9", "3.13"]
-        exclude:
-          - {os: ubuntu-latest, python: "3.9"}   # the Ubuntu runner image no longer ships 3.9; macOS and Windows still cover it
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -39,17 +37,14 @@ jobs:
         include:
           - os: macos-latest
             flags: --windowed --name Cortex
-            sep: ':'
             pack: ditto -c -k --keepParent dist/Cortex.app Cortex-mac-apple-silicon.zip
             file: Cortex-mac-apple-silicon.zip
           - os: windows-latest
             flags: --onefile --windowed --name Cortex
-            sep: ';'
             pack: copy dist\Cortex.exe Cortex-windows.exe
             file: Cortex-windows.exe
           - os: ubuntu-latest
             flags: --onefile --name cortex
-            sep: ':'
             pack: tar -czf Cortex-linux-x86_64.tar.gz -C dist cortex
             file: Cortex-linux-x86_64.tar.gz
     runs-on: ${{ matrix.os }}
@@ -60,8 +55,7 @@ jobs:
           python-version: "3.13"
       - run: pip install pyinstaller
       # the app itself needs nothing but Python. PyInstaller only wraps it, with the demo notes, into one download.
-      - shell: bash
-        run: pyinstaller --noconfirm ${{ matrix.flags }} --add-data "notes${{ matrix.sep }}notes" brain_app.py
+      - run: pyinstaller --noconfirm ${{ matrix.flags }} --add-data notes:notes brain_app.py
       - run: ${{ matrix.pack }}
       - name: attach to the release
         shell: bash
