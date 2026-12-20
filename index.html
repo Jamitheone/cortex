@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Cortex — your notes, as a brain you can ask</title>
+<meta name="description" content="Cortex turns a folder of notes into a searchable, living neural map and answers questions with the file that actually says it. Local, no account, plain Python. Try the live demo.">
+<style>
+  :root{--bg:#0c0e13;--panel:#11141c;--ink:#e8edf6;--dim:#8b93a6;--line:#1f2430;--cy:#22d3ee;--am:#f4b740}
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%}
+  body{background:var(--bg);color:var(--ink);font:400 16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;display:flex;flex-direction:column;min-height:100%}
+  a{color:var(--cy);text-decoration:none}
+  a:hover{text-decoration:underline}
+  header{padding:22px 20px 14px;max-width:960px;width:100%;margin:0 auto}
+  h1{margin:0;font-size:26px;font-weight:800;letter-spacing:.01em}
+  h1 .dot{color:var(--cy)}
+  .sub{margin:6px 0 0;color:var(--dim);font-size:15px;max-width:60ch}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0 4px}
+  .chips .lbl{width:100%;color:var(--dim);font-size:12px;text-transform:uppercase;letter-spacing:.12em;margin-bottom:2px}
+  button.chip{appearance:none;cursor:pointer;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:999px;padding:8px 14px;font-size:14px;transition:border-color .15s,color .15s}
+  button.chip:hover{border-color:var(--cy)}
+  button.chip.on{border-color:var(--am);color:var(--am)}
+  button.chip:focus-visible{outline:2px solid var(--cy);outline-offset:2px}
+  main{flex:1;min-height:340px;display:flex;padding:0 20px 16px;max-width:960px;width:100%;margin:0 auto}
+  .stage{flex:1;position:relative;border:1px solid var(--line);border-radius:14px;overflow:hidden;background:#06070b}
+  iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
+  footer{padding:14px 20px 26px;max-width:960px;width:100%;margin:0 auto;color:var(--dim);font-size:13px;border-top:1px solid var(--line);display:flex;flex-wrap:wrap;gap:6px 18px;align-items:center}
+  footer b{color:var(--ink);font-weight:600}
+</style>
+<link rel="manifest" href="manifest.webmanifest"><meta name="theme-color" content="#0c0e13"><link rel="apple-touch-icon" href="icon-192.png"></head>
+<body>
+<header>
+  <h1>Cortex<span class="dot">.</span></h1>
+  <p class="sub">Your notes, as a brain you can ask. Cortex reads the links between your notes and the imports between your files, finds the people in them, and answers with the file that actually says it. This is a live demo on 30 invented notes. Pick a question and watch it recall.</p>
+  <div class="chips" id="chips">
+    <span class="lbl">Ask the brain</span>
+  </div>
+</header>
+<main>
+  <div class="stage">
+    <iframe id="brain" src="demo.html" title="Cortex neural view — live recall on the demo notes" loading="eager"></iframe>
+  </div>
+</main>
+<footer>
+  <span>Runs on <b>your own machine</b>. No account. Plain Python, no dependencies.</span>
+  <a href="https://github.com/Jamitheone/cortex">Source &amp; downloads on GitHub</a>
+  <span>MIT</span>
+  <span>Add to Home Screen to install</span>
+</footer>
+<script>
+  // The 5 questions the demo has real recall data for (site/build_demo.py QUERIES). Only these return answers.
+  var QS = [
+    "when does the Lichen Atlas go to press",
+    "who is Marisol Quenby",
+    "what paper do we use for the interior",
+    "who handles distribution",
+    "what came out of the press check"
+  ];
+  var frame = document.getElementById('brain'), chips = document.getElementById('chips'), active = null;
+  function ask(q, el){
+    frame.contentWindow.postMessage({cortexRecall: q}, '*'); // demo.html listens for this (DRIVER)
+    if(active) active.classList.remove('on');
+    active = el; el.classList.add('on');
+  }
+  QS.forEach(function(q){
+    var b = document.createElement('button');
+    b.className = 'chip'; b.type = 'button'; b.textContent = q;
+    b.addEventListener('click', function(){ ask(q, b); });
+    chips.appendChild(b);
+  });
+  // Kick the first recall once the graph has loaded and settled.
+  frame.addEventListener('load', function(){ setTimeout(function(){ ask(QS[0], chips.querySelector('button')); }, 1800); });
+</script>
+<script>if('serviceWorker' in navigator)addEventListener('load',()=>navigator.serviceWorker.register('sw.js'));</script></body>
+</html>
