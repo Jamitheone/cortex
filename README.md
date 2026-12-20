@@ -2,6 +2,8 @@
 
 Your notes, as a brain you can ask.
 
+**[Try the live demo](https://jamitheone.github.io/cortex/)** — no install, runs in the browser on 30 demo notes. Add it to your home screen to keep it.
+
 ![Cortex neural view recalling an answer from the demo notes](site/cortex-demo.png)
 
 Cortex turns a folder of notes, docs and code into a searchable, living map. It reads the `[[links]]` between your notes and the imports between your source files, finds the people in them, and answers questions with the file that actually says it. It runs on your own machine, needs no account, and is plain Python with no dependencies. It works the same on macOS, Windows and Linux.
